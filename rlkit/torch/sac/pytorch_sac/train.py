@@ -41,7 +41,7 @@ import pdb
 class Workspace(object):
     def __init__(self, cfg, env_name, env=None, mujoco=False, goal_idx=0):
         # self.work_dir = os.getcwd()
-        self.work_dir = "./offline_dataset"
+        self.work_dir = os.environ.get("OFFLINE_DATA_ROOT", "./offline_dataset")
         self.work_dir = os.path.join(self.work_dir, env_name, f'goal_idx{goal_idx}')
         os.makedirs(self.work_dir, exist_ok=True)
         print(f'workspace: {self.work_dir}')

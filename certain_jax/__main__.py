@@ -1,9 +1,12 @@
 """FOCAL + CERTAIN on Point-Robot: `python -m certain_jax --stage {pretrain,policy}`.
 
 Mirrors run_point_robot.sh stage for stage on the torch-generated dataset in
-./offline_dataset/point-robot. Metrics go to wandb only.
+./offline_dataset/point-robot. Metrics go to wandb and to a `progress.csv` in
+the run directory, the column names the torch pipeline logs, so
+`report_results.py` reads either implementation's runs.
 """
 import argparse
+import csv
 import dataclasses
 import functools
 import json
@@ -16,8 +19,8 @@ import jax.numpy as jnp
 import numpy as np
 import wandb
 
-from gentle_jax.data import build_dataset, list_checkpoints
-from gentle_jax.envs import make_point_robot
+from certain_jax.data import build_dataset, list_checkpoints
+from certain_jax.envs import make_point_robot
 
 from certain_jax.certain import (CertainConfig, Nets, create_policy_state,
                                  create_pretrain_state, evaluate, load_params,
@@ -66,7 +69,9 @@ def load_data(exp, data_dir, cfg):
 
 def datagen(args):
     """Stage 1 with gentle_jax's SAC: CERTAIN's mixed-quality dataset (pytorch_sac train_point.yaml)."""
-    from gentle_jax.sac import SacConfig, run_datagen_checkpoints
+    from gentle_jax.sac import SacConfig
+
+    from certain_jax.datagen import run_datagen_checkpoints
     with open(args.config) as f:
         exp = json.load(f)
     n_tasks = exp['env_params']['n_tasks']
@@ -80,6 +85,25 @@ def datagen(args):
           flush=True)
     run_datagen_checkpoints(sac, args.data_dir, checkpoints, env, env_params, n_tasks=n_tasks,
                             num_episodes=exp['algo_params']['n_trj'], seed=args.seed)
+
+
+class ProgressCsv(object):
+    """`progress.csv` with the torch pipeline's columns, so report_results.py reads it."""
+
+    def __init__(self, path):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        self.file = open(path, 'w', newline='')
+        self.writer = None
+
+    def log(self, row):
+        if self.writer is None:
+            self.writer = csv.DictWriter(self.file, fieldnames=list(row))
+            self.writer.writeheader()
+        self.writer.writerow(row)
+        self.file.flush()
+
+    def close(self):
+        self.file.close()
 
 
 def main():
@@ -128,6 +152,8 @@ def main():
                        'eval_tasks': eval_tasks})
     started = time.time()
 
+    progress = ProgressCsv(os.path.join(out_dir, 'progress.csv'))
+
     if args.stage == 'pretrain':
         state = create_pretrain_state(cfg, nets, k_init)
         jit_iter = jax.jit(functools.partial(pretrain_iteration, cfg=cfg, nets=nets,
@@ -135,7 +161,9 @@ def main():
         for it in range(cfg.num_iterations):
             state, metrics = jit_iter(state)
             metrics = {k: float(v) for k, v in metrics.items()}
-            wandb.log({'Epoch': it, **metrics, 'time': time.time() - started}, step=it)
+            row = {'Epoch': it, **metrics, 'time': time.time() - started}
+            wandb.log(row, step=it)
+            progress.log(row)
             print(f'itr {it:3d}  focal {metrics["focal_loss"]:.4f}  '
                   f'hvar {metrics["heteroscedastic_var"]:.4f}  ({time.time() - started:.0f}s)', flush=True)
         save_params(os.path.join(out_dir, 'agent.msgpack'), state.rep.params)
@@ -168,6 +196,7 @@ def main():
             row = {'Epoch': it, **{k: float(v) for k, v in stats.items()},
                    **{k: float(v) for k, v in metrics.items()}, 'time': time.time() - started}
             wandb.log(row, step=it)
+            progress.log(row)
             print(f'itr {it:3d}  zero-shot {row["first_OnlineReturn_all_test_tasks"]:7.2f}  '
                   f'one-shot {row["second_OnlineReturn_all_test_tasks"]:7.2f}  '
                   f'offline {row["Average_OfflineReturn_all_test_tasks"]:7.2f}  '
@@ -177,6 +206,7 @@ def main():
                      'target_vf': state.target_vf, 'policy': state.policy.params,
                      'encoder': state.encoder, 'unc': state.unc})
         print(f'saved {out_dir}/agent.msgpack')
+    progress.close()
     wandb.finish()
 
 

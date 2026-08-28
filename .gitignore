@@ -151,3 +151,5 @@ run_logs/
 exp/
 wandb/
 logs_jax/
+run_logs_jax/
+offline_dataset_gpu/

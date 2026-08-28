@@ -68,6 +68,8 @@ def main(config, gpu, docker, debug, eval, n_workers, goal_idx=0, seed=0):
         cfg = compose(config_name="train_point")
     else:
         cfg = compose(config_name="train")
+    # the yaml hard-codes cuda:0; SAC_DEVICE=cpu runs stage 1 on a machine without a GPU
+    cfg.device = os.environ.get("SAC_DEVICE", cfg.device)
 
     print('cfg.agent', cfg.agent)
     args_list = []

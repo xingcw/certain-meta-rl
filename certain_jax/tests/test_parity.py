@@ -17,8 +17,9 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from gentle_jax.data import build_dataset, list_checkpoints
 from gentle_jax.networks import _normal_log_prob
+
+from certain_jax.data import build_dataset, list_checkpoints
 
 from certain_jax.certain import (CertainConfig, Nets, policy_nets_from_torch,
                                  representation_from_torch)
