@@ -19,23 +19,23 @@ import numpy as np
 np.int = int  # 动态修复 np.int 被废弃的问题
 
 
-mujoco_version = '200'  # 默认版本
+mujoco_version = 'none'
 if '--mujoco_version' in sys.argv:
     idx = sys.argv.index('--mujoco_version')
     if idx + 1 < len(sys.argv):
         mujoco_version = sys.argv[idx + 1].strip()
 
-# 设置 MuJoCo 环境变量
+# 'none' leaves MUJOCO_PY_MJPRO_PATH unset so rlkit.envs only imports the non_mujoco_* envs
 if mujoco_version == '131':
     os.environ['MUJOCO_PY_MJPRO_PATH'] = os.path.expanduser('~/.mujoco/mjpro131')
     os.environ['LD_LIBRARY_PATH'] = f"{os.environ.get('LD_LIBRARY_PATH', '')}:{os.path.expanduser('~/.mujoco/mjpro131/bin')}:/usr/lib/nvidia"
 elif mujoco_version == '200':
-    os.environ['MUJOCO_PY_MJPRO_PATH'] = '/home/autolab/.mujoco/mujoco200'
-    os.environ['LD_LIBRARY_PATH'] = f"{os.environ.get('LD_LIBRARY_PATH', '')}:/home/autolab/.mujoco/mujoco200/bin:/usr/lib/nvidia"
-else:
-    raise ValueError(f"Unsupported MuJoCo version: {mujoco_version}. Supported versions: '131', '200'")
+    os.environ['MUJOCO_PY_MJPRO_PATH'] = os.path.expanduser('~/.mujoco/mujoco200')
+    os.environ['LD_LIBRARY_PATH'] = f"{os.environ.get('LD_LIBRARY_PATH', '')}:{os.path.expanduser('~/.mujoco/mujoco200/bin')}:/usr/lib/nvidia"
+elif mujoco_version != 'none':
+    raise ValueError(f"Unsupported MuJoCo version: {mujoco_version}. Supported versions: '131', '200', 'none'")
 
-print(f"MuJoCo version {mujoco_version} set successfully!")
+print(f"MuJoCo version: {mujoco_version}")
 
 
 from rlkit.envs import ENVS
@@ -46,6 +46,7 @@ from rlkit.torch.networks import FlattenMlp, MlpEncoder, RecurrentEncoder, MlpDe
 from rlkit.torch.sac.certain import CERTAINSoftActorCritic
 from rlkit.torch.sac.agent import PEARLAgent
 from rlkit.launchers.launcher_util import setup_logger
+from rlkit.core import logger as rlkit_logger
 import rlkit.torch.pytorch_util as ptu
 from configs.default import default_config
 
@@ -56,7 +57,9 @@ def global_seed(seed=0):
     random.seed(seed)
 
 def experiment(gpu_id, variant, seed=None):
-    os.sched_setaffinity(0, [gpu_id * 8 + i for i in range(8)])
+    cpus = sorted(os.sched_getaffinity(0))
+    if len(cpus) >= 8 * (gpu_id + 1):
+        os.sched_setaffinity(0, cpus[gpu_id * 8:(gpu_id + 1) * 8])
     os.environ["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
 
     # create multi-task environment and sample tasks, normalize obs if provided with 'normalizer.npz'
@@ -277,6 +280,12 @@ def experiment(gpu_id, variant, seed=None):
     # create logging directory
     # TODO support Docker
     exp_id = 'debug' if DEBUG else variant['util_params']['exp_name']
+    # Pool workers are reused across seeds and rlkit's logger is module-global:
+    # drop the previous seed's file outputs or its progress.csv keeps growing.
+    for f in list(rlkit_logger._tabular_outputs):
+        rlkit_logger.remove_tabular_output(f)
+    for f in list(rlkit_logger._text_outputs):
+        rlkit_logger.remove_text_output(f)
     experiment_log_dir = setup_logger(
         variant['env_name'],
         variant=variant,
@@ -308,7 +317,7 @@ def deep_update_dict(fr, to):
 
 @click.command()
 @click.argument('config', default=None)
-@click.option('--mujoco_version', type=click.Choice(['131', '200'], case_sensitive=False), default='200', help='MuJoCo version, default is --mujoco_version=200')
+@click.option('--mujoco_version', type=click.Choice(['131', '200', 'none'], case_sensitive=False), default='none', help='MuJoCo version; none = non-MuJoCo envs only')
 @click.option('--gpu', default="0,1,2,3", type=str, help="Comma-separated list of gpu.")
 @click.option('--seed', default="0", type=str, help="Comma-separated list of seeds.")
 @click.option('--exp_name', default=None)
