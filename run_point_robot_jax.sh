@@ -21,6 +21,8 @@ SEEDS=${SEEDS:-0,1,2,3}
 DATA_SEED=${DATA_SEED:-1}
 REGEN_DATA=${REGEN_DATA:-1}
 WANDB_MODE_ARG=${WANDB_MODE_ARG:-online}
+ALGO=${ALGO:-FOCAL}                        # FOCAL or UNICORN, the algo_params block
+OUTDIR=${OUTDIR:-./logs_jax/point-robot}   # run dirs: $OUTDIR/<algo>_mix_z0_hvar_*/seed*
 LOGDIR=./run_logs_jax
 mkdir -p $LOGDIR
 
@@ -32,16 +34,19 @@ else
     echo "[1/3] reusing the dataset on disk (REGEN_DATA=1 to rebuild)"
 fi
 
-TAG=${SEEDS//,/-}
-echo "[2/3] FOCAL pretrain encoder + uncertainty net, seeds $SEEDS   $(date)"
-uv run python -u -m certain_jax --stage pretrain --config $CONFIG --data_dir $DATA_DIR \
-    --seed "$SEEDS" --wandb_mode "$WANDB_MODE_ARG" 2>&1 | tee $LOGDIR/2_pretrain_seed${TAG}.log
+LOW=$(echo "$ALGO" | tr 'A-Z' 'a-z')
+TAG=${LOW}_${SEEDS//,/-}
+echo "[2/3] $ALGO pretrain encoder + uncertainty net, seeds $SEEDS   $(date)"
+uv run python -u -m certain_jax --stage pretrain --algo_type "$ALGO" --config $CONFIG \
+    --data_dir $DATA_DIR --logdir $OUTDIR \
+    --seed "$SEEDS" --wandb_mode "$WANDB_MODE_ARG" 2>&1 | tee $LOGDIR/2_pretrain_${TAG}.log
 
-echo "[3/3] FOCAL policy training + one-shot eval, seeds $SEEDS   $(date)"
-uv run python -u -m certain_jax --stage policy --config $CONFIG --data_dir $DATA_DIR \
-    --seed "$SEEDS" --wandb_mode "$WANDB_MODE_ARG" 2>&1 | tee $LOGDIR/3_policy_seed${TAG}.log
+echo "[3/3] $ALGO policy training + one-shot eval, seeds $SEEDS   $(date)"
+uv run python -u -m certain_jax --stage policy --algo_type "$ALGO" --config $CONFIG \
+    --data_dir $DATA_DIR --logdir $OUTDIR \
+    --seed "$SEEDS" --wandb_mode "$WANDB_MODE_ARG" 2>&1 | tee $LOGDIR/3_policy_${TAG}.log
 
 echo "done $(date)"
 echo "compare against the paper with:"
-echo "  uv run python report_results.py --paper_key FOCAL \\"
-echo "    --glob './logs_jax/point-robot/focal_mix_z0_hvar_weighted/seed*/progress.csv'"
+echo "  uv run python report_results.py --paper_key $ALGO \\"
+echo "    --glob '$OUTDIR/${LOW}_mix_z0_hvar_weighted/seed*/progress.csv'"
