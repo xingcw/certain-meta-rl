@@ -1,11 +1,13 @@
-"""FOCAL + CERTAIN meta-training and one-shot evaluation.
+"""FOCAL/UNICORN + CERTAIN meta-training and one-shot evaluation.
 
 Port of rlkit.torch.sac.certain.CERTAINSoftActorCritic (BRAC policy update
 path) and the evaluation protocols of rlkit.core.rl_algorithm that the paper
 reports. Two stages, as in the torch code with `separate_train=True`:
 
-pretrain  the context encoder and the uncertainty net on the FOCAL loss wrapped
-          in the heteroscedastic NLL; the policy is untouched.
+pretrain  the context encoder and the uncertainty net on the representation
+          loss (FOCAL: distance metric; UNICORN: recon NLL + weighted FOCAL,
+          plus the decoder) wrapped in the heteroscedastic NLL; the policy is
+          untouched.
 policy    with the encoder frozen, one SAC-style step per update:
           1. z per task from a fresh context batch (uncertainty-weighted);
           2. the SAC batch is doubled: [z-conditioned ; z0-conditioned], the
@@ -34,7 +36,7 @@ from flax.training.train_state import TrainState
 from gentle_jax.networks import Mlp, TanhGaussianPolicy, tanh_normal_sample
 
 from certain_jax.losses import (encode, focal_loss, heteroscedastic_loss,
-                                infer_z, uncertainty)
+                                infer_z, recon_loss, uncertainty)
 
 
 @struct.dataclass
@@ -57,6 +59,8 @@ class CertainConfig:
     num_evals: int = struct.field(pytree_node=False, default=3)
     eval_deterministic: bool = struct.field(pytree_node=False, default=False)
     z_strategy: str = struct.field(pytree_node=False, default='weighted')
+    use_focal_loss: bool = struct.field(pytree_node=False, default=True)
+    use_recon_loss: bool = struct.field(pytree_node=False, default=False)
     use_hvar: bool = struct.field(pytree_node=False, default=True)
     train_z0_policy: bool = struct.field(pytree_node=False, default=True)
     max_entropy: bool = struct.field(pytree_node=False, default=True)
@@ -67,6 +71,8 @@ class CertainConfig:
     reward_scale: float = 100.0
     soft_target_tau: float = 0.005
     focal_loss_weight: float = 1.0
+    recon_loss_weight: float = 1.0
+    hete_offset: float = 10.0
     hvar_punish_w: float = 10.0
     context_lr: float = 3e-4
     policy_lr: float = 3e-4
@@ -86,6 +92,11 @@ class CertainConfig:
         d = self.obs_dim + self.action_dim + 1
         return d + self.obs_dim if self.use_next_obs_in_context else d
 
+    @property
+    def decoder_out_dim(self):
+        # mean and variance of the Gaussian over r (and s' when in context)
+        return 2 * (1 + self.obs_dim) if self.use_next_obs_in_context else 2
+
 
 class Nets(object):
     """The modules of launch_experiment.py, built once and closed over by the jitted functions."""
@@ -95,6 +106,9 @@ class Nets(object):
         self.encoder = Mlp(hidden_sizes=(cfg.encoder_hidden,) * 3,
                            output_size=cfg.latent_dim, output_activation='tanh')
         self.unc = Mlp(hidden_sizes=(cfg.net_size,), output_size=1)
+        # torch's context_decoder (MlpDecoder [200]*3, identity output)
+        self.decoder = Mlp(hidden_sizes=(cfg.encoder_hidden,) * 3,
+                           output_size=cfg.decoder_out_dim)
         self.qf = Mlp(hidden_sizes=h, output_size=1)
         self.vf = Mlp(hidden_sizes=h, output_size=1)
         self.c = Mlp(hidden_sizes=h, output_size=1)
@@ -144,16 +158,18 @@ class PolicyState:
 def init_representation(cfg, nets, key):
     k_enc, k_unc = jax.random.split(key)
     ctx = jnp.zeros((1, 1, cfg.context_dim))
-    enc = nets.encoder.init(k_enc, ctx)['params']
-    unc = nets.unc.init(k_unc, jnp.zeros((1, 1, cfg.latent_dim)))['params']
-    return enc, unc
+    params = {'encoder': nets.encoder.init(k_enc, ctx)['params'],
+              'unc': nets.unc.init(k_unc, jnp.zeros((1, 1, cfg.latent_dim)))['params']}
+    if cfg.use_recon_loss:
+        s_z_a = jnp.zeros((1, 1, cfg.obs_dim + cfg.latent_dim + cfg.action_dim))
+        params['decoder'] = nets.decoder.init(jax.random.fold_in(key, 2), s_z_a)['params']
+    return params
 
 
 def create_pretrain_state(cfg, nets, key):
     k_init, k_rng = jax.random.split(key)
-    enc, unc = init_representation(cfg, nets, k_init)
-    # torch uses two Adam optimizers with the same lr; Adam is per-parameter so one suffices
-    rep = TrainState.create(apply_fn=None, params={'encoder': enc, 'unc': unc},
+    # torch uses one Adam per module with the same lr; Adam is per-parameter so one suffices
+    rep = TrainState.create(apply_fn=None, params=init_representation(cfg, nets, k_init),
                             tx=optax.adam(cfg.context_lr))
     return PretrainState(rep=rep, step=jnp.array(0, jnp.int32), rng=k_rng)
 
@@ -210,11 +226,22 @@ def pretrain_step(state, key, cfg, nets, context_data):
 
     def loss_fn(params):
         z = encode(nets.encoder, params['encoder'], context)
-        focal = focal_loss(z.mean(axis=1), indices)
-        total = cfg.focal_loss_weight * focal
+        total = 0.0
+        metrics = {}
+        if cfg.use_focal_loss:
+            focal = focal_loss(z.mean(axis=1), indices)
+            total += cfg.focal_loss_weight * focal
+            metrics['focal_loss'] = focal
+        if cfg.use_recon_loss:
+            recon = recon_loss(nets.decoder, params['decoder'], z, context,
+                               cfg.obs_dim, cfg.action_dim)
+            total += cfg.recon_loss_weight * recon
+            metrics['recon_loss'] = recon
         var_mean = uncertainty(nets.unc, params['unc'], jax.lax.stop_gradient(z)).mean()
-        loss = heteroscedastic_loss(total, var_mean) if cfg.use_hvar else total
-        return loss, {'focal_loss': focal, 'total_loss': total,
+        # torch applies hete_offset only on the UNICORN/RECON path
+        offset = cfg.hete_offset if cfg.use_recon_loss else 0.0
+        loss = heteroscedastic_loss(total, var_mean, offset) if cfg.use_hvar else total
+        return loss, {**metrics, 'total_loss': total,
                       'heteroscedastic_var': var_mean, 'heteroscedastic_loss': loss}
 
     (_, metrics), grads = jax.value_and_grad(loss_fn, has_aux=True)(state.rep.params)
@@ -509,13 +536,15 @@ def load_params(path, template):
 
 
 def representation_from_torch(agent_pth):
-    """Encoder and uncertainty-net params from a torch `agent.pth` of the pretrain stage."""
+    """{'encoder', 'unc'[, 'decoder']} params from a torch `agent.pth` of the pretrain stage."""
     import torch
     from gentle_jax.networks import mlp_params_from_torch
     ck = torch.load(agent_pth, map_location='cpu', weights_only=False)
-    enc = mlp_params_from_torch(ck['context_encoder'], num_hidden=3)
-    unc = mlp_params_from_torch(ck['uncertainty_mlp'], num_hidden=1)
-    return jax.tree_util.tree_map(jnp.asarray, enc), jax.tree_util.tree_map(jnp.asarray, unc)
+    out = {'encoder': mlp_params_from_torch(ck['context_encoder'], num_hidden=3),
+           'unc': mlp_params_from_torch(ck['uncertainty_mlp'], num_hidden=1)}
+    if 'context_decoder' in ck:
+        out['decoder'] = mlp_params_from_torch(ck['context_decoder'], num_hidden=3)
+    return jax.tree_util.tree_map(jnp.asarray, out)
 
 
 def policy_nets_from_torch(agent_pth):
