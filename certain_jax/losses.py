@@ -1,7 +1,7 @@
 """Representation losses and task inference of CERTAIN.
 
 Ports of rlkit.torch.sac.certain.CERTAINSoftActorCritic.FOCAL_z_loss /
-HeteroscedasticLoss and rlkit.torch.sac.agent.PEARLAgent.infer_posterior.
+Recon_loss / HeteroscedasticLoss and rlkit.torch.sac.agent.PEARLAgent.infer_posterior.
 Shapes follow torch: a context batch is (num_tasks, num_transitions, dim) and
 the encoder emits one latent per transition.
 """
@@ -9,6 +9,7 @@ import jax
 import jax.numpy as jnp
 
 FOCAL_EPS = 1e-3
+RECON_EPS = 1e-8
 HVAR_LOSS_FLOOR = 1e-4
 
 
@@ -42,14 +43,35 @@ def focal_loss(z_task, indices, eps=FOCAL_EPS):
     return pos / (pos_cnt + eps) + neg / (neg_cnt + eps)
 
 
-def heteroscedastic_loss(total_loss, var_mean):
+def recon_loss(decoder, dec_params, z, context, obs_dim, action_dim, eps=RECON_EPS):
+    """Gaussian NLL of the context targets (r or (r, s')) given (s, z, a);
+    torch's Recon_loss of the UNICORN/RECON path.
+
+    Faithful to torch: each transition is decoded from its OWN per-transition
+    latent z_t (the `.expand(mb, b, -1)` there is a no-op on the already
+    (mb, b, d) latents), not from a task-level aggregate.
+    """
+    target = context[..., obs_dim + action_dim:]
+    s_z_a = jnp.concatenate([context[..., :obs_dim], z,
+                             context[..., obs_dim:obs_dim + action_dim]], axis=-1)
+    param = decoder.apply({'params': dec_params}, s_z_a)
+    half = param.shape[-1] // 2
+    mean = param[..., :half]
+    var = jax.nn.softplus(param[..., half:])
+    log_prob = -(target - mean) ** 2 / (var + eps) - jnp.log(jnp.sqrt(var) + eps)
+    return -jnp.mean(log_prob)
+
+
+def heteroscedastic_loss(total_loss, var_mean, offset=0.0):
     """Gaussian heteroscedastic NLL wrapping the representation loss.
 
     L / (2 sigma^2) + log sigma with a scalar sigma^2 (the batch mean of the
     per-transition variances). torch's `max(1e-4, loss)` cuts the encoder
-    gradient when the wrapped loss is already below the floor.
+    gradient when the wrapped loss is already below the floor. `offset` is
+    torch's hete_offset, applied on the UNICORN/RECON path where the wrapped
+    loss is a NLL and can be negative.
     """
-    loss = jnp.maximum(total_loss, HVAR_LOSS_FLOOR)
+    loss = jnp.maximum(total_loss + offset, HVAR_LOSS_FLOOR)
     return loss / (2.0 * var_mean) + jnp.log(jnp.sqrt(var_mean))
 
 

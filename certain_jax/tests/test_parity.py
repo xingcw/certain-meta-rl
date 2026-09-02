@@ -22,7 +22,8 @@ from gentle_jax.networks import _normal_log_prob
 
 from certain_jax.certain import (CertainConfig, Nets, policy_nets_from_torch,
                                  representation_from_torch)
-from certain_jax.losses import focal_loss, heteroscedastic_loss, infer_z, uncertainty, encode
+from certain_jax.losses import (encode, focal_loss, heteroscedastic_loss,
+                                infer_z, recon_loss, uncertainty)
 
 
 def torch_nets(cfg, pre_pth, policy_pth):
@@ -73,7 +74,8 @@ def main():
     jnets = Nets(cfg)
     tn = torch_nets(cfg, args.pre, args.policy)
     agent = tn['agent']
-    enc_p, unc_p = representation_from_torch(args.pre)
+    rep = representation_from_torch(args.pre)
+    enc_p, unc_p = rep['encoder'], rep['unc']
 
     train_tasks = list(range(0, 20, 2))
     steps = list_checkpoints(args.data_dir, 0)
@@ -110,6 +112,27 @@ def main():
     ok &= check('FOCAL loss', focal_j, focal_t.item(), 1e-5)
     ok &= check('heteroscedastic var (batch mean)', var_mean, hvar_t.item(), 1e-6)
     ok &= check('heteroscedastic loss', hloss_j, hloss_t.item(), 1e-5)
+
+    # UNICORN path: Gaussian reconstruction NLL and the +hete_offset hvar wrap,
+    # on a freshly initialized decoder shared between the two frameworks
+    from rlkit.torch.networks import MlpDecoder
+    from gentle_jax.networks import mlp_params_from_torch
+    dec_t = MlpDecoder(hidden_sizes=[200] * 3,
+                       input_size=cfg.obs_dim + cfg.latent_dim + cfg.action_dim,
+                       output_size=cfg.decoder_out_dim)
+    dec_p = jax.tree_util.tree_map(
+        jnp.asarray, mlp_params_from_torch(dec_t.state_dict(), num_hidden=3))
+    shim.obs_dim, shim.action_dim, shim.context_decoder = cfg.obs_dim, cfg.action_dim, dec_t
+    shim.algo_type, shim.hete_offset = 'UNICORN', 10.0
+    with torch.no_grad():
+        recon_t = C.Recon_loss(shim, ctx_t)
+        uni_t = 0.5 * focal_t + recon_t  # point-robot.json UNICORN weights
+        uh_t, _ = C.HeteroscedasticLoss(shim, ctx_t, uni_t)
+    recon_j = recon_loss(jnets.decoder, dec_p, z, jnp.asarray(context),
+                         cfg.obs_dim, cfg.action_dim)
+    uh_j = heteroscedastic_loss(0.5 * focal_j + recon_j, var_mean, offset=10.0)
+    ok &= check('UNICORN recon loss', recon_j, recon_t.item(), 1e-5)
+    ok &= check('UNICORN heteroscedastic loss (+offset)', uh_j, uh_t.item(), 1e-5)
 
     if args.policy:
         print('policy stage networks:')

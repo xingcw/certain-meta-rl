@@ -68,7 +68,7 @@
             "use_recon_loss": true,
             "focal_loss_weight": 0.5,
             "recon_loss_weight": 1.0,
-            "pretrained_agent_path": "logs/point-robot/pre/unicorn_mix_z0_pre_+10"
+            "pretrained_agent_path": "logs/point-robot/pre/unicorn_mix_z0_hvar_pre"
         },
         "RECON": {
             "hvar_punish_w": 2,

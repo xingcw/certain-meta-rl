@@ -1,4 +1,4 @@
-"""FOCAL + CERTAIN on Point-Robot: `python -m certain_jax --stage {pretrain,policy}`.
+"""FOCAL/UNICORN + CERTAIN on Point-Robot: `python -m certain_jax --stage {pretrain,policy} [--algo_type UNICORN]`.
 
 Mirrors run_point_robot.sh stage for stage on the torch-generated dataset in
 ./offline_dataset/point-robot. Metrics go to wandb only.
@@ -29,7 +29,10 @@ def config_from_json(path, stage, args):
     with open(path) as f:
         exp = json.load(f)
     ap = exp['algo_params']
-    focal = ap['FOCAL']
+    algo = ap[args.algo_type]
+    # per-algo loss flags, as certain.py's `params = kwargs[algo_type]`; the json
+    # blocks are external dicts, so .get with the configs/default.py fallbacks
+    use_recon = algo.get('use_recon_loss', False)
     return CertainConfig(
         latent_dim=exp['latent_size'],
         num_train_tasks=exp['n_train_tasks'],
@@ -47,8 +50,12 @@ def config_from_json(path, stage, args):
         use_brac=bool(ap['use_brac']),
         discount=ap['discount'],
         reward_scale=ap['reward_scale'],
-        focal_loss_weight=focal['focal_loss_weight'],
-        hvar_punish_w=focal['hvar_punish_w'] if args.hvar_punish_w is None else args.hvar_punish_w,
+        use_focal_loss=algo.get('use_focal_loss', True),
+        use_recon_loss=use_recon,
+        focal_loss_weight=algo['focal_loss_weight'],
+        recon_loss_weight=algo.get('recon_loss_weight', 1.0),
+        hete_offset=ap.get('hete_offset', 10.0),
+        hvar_punish_w=algo['hvar_punish_w'] if args.hvar_punish_w is None else args.hvar_punish_w,
     ), exp
 
 
@@ -82,9 +89,20 @@ def datagen(args):
                             num_episodes=exp['algo_params']['n_trj'], seed=args.seed)
 
 
+def convert(args):
+    """Pack a per-trajectory .npy dataset (pytorch_sac collector) into step<ckpt>.npz files."""
+    from gentle_jax.data import convert_to_npz
+    with open(args.config) as f:
+        exp = json.load(f)
+    n = convert_to_npz(args.data_dir, range(exp['env_params']['n_tasks']),
+                       exp['algo_params']['n_trj'], obs_dim=2, action_dim=2)
+    print(f'{args.data_dir}: wrote {n} npz files', flush=True)
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('--stage', choices=['datagen', 'pretrain', 'policy'], required=True)
+    ap.add_argument('--stage', choices=['datagen', 'convert', 'pretrain', 'policy'], required=True)
+    ap.add_argument('--algo_type', choices=['FOCAL', 'UNICORN'], default='FOCAL')
     ap.add_argument('--config', default='./configs/point-robot.json')
     ap.add_argument('--data_dir', default='./offline_dataset/point-robot')
     ap.add_argument('--logdir', default='./logs_jax/point-robot')
@@ -104,12 +122,15 @@ def main():
 
     if args.stage == 'datagen':
         return datagen(args)
+    if args.stage == 'convert':
+        return convert(args)
 
     cfg, exp = config_from_json(args.config, args.stage, args)
     if args.num_iterations is not None:
         cfg = cfg.replace(num_iterations=args.num_iterations)
-    exp_name = args.exp_name or ('focal_mix_z0_hvar_pre' if args.stage == 'pretrain'
-                                 else f'focal_mix_z0_hvar_{cfg.z_strategy}')
+    algo = args.algo_type.lower()
+    exp_name = args.exp_name or (f'{algo}_mix_z0_hvar_pre' if args.stage == 'pretrain'
+                                 else f'{algo}_mix_z0_hvar_{cfg.z_strategy}')
     out_dir = os.path.join(args.logdir, exp_name, f'seed{args.seed}')
 
     train_tasks, eval_tasks, train_data, eval_data = load_data(exp, args.data_dir, cfg)
@@ -136,20 +157,21 @@ def main():
             state, metrics = jit_iter(state)
             metrics = {k: float(v) for k, v in metrics.items()}
             wandb.log({'Epoch': it, **metrics, 'time': time.time() - started}, step=it)
-            print(f'itr {it:3d}  focal {metrics["focal_loss"]:.4f}  '
+            losses = '  '.join(f'{k.replace("_loss", "")} {metrics[k]:.4f}'
+                               for k in ('focal_loss', 'recon_loss') if k in metrics)
+            print(f'itr {it:3d}  {losses}  '
                   f'hvar {metrics["heteroscedastic_var"]:.4f}  ({time.time() - started:.0f}s)', flush=True)
         save_params(os.path.join(out_dir, 'agent.msgpack'), state.rep.params)
         print(f'saved {out_dir}/agent.msgpack')
     else:
         pretrained = args.pretrained or os.path.join(
-            args.logdir, 'focal_mix_z0_hvar_pre', f'seed{args.seed}', 'agent.msgpack')
+            args.logdir, f'{algo}_mix_z0_hvar_pre', f'seed{args.seed}', 'agent.msgpack')
         if pretrained.endswith('.pth'):
-            enc, unc = representation_from_torch(pretrained)
+            rep = representation_from_torch(pretrained)
         else:
             tmp = create_pretrain_state(cfg, nets, k_init).rep.params
             rep = load_params(pretrained, tmp)
-            enc, unc = rep['encoder'], rep['unc']
-        state = create_policy_state(cfg, nets, k_init, enc, unc)
+        state = create_policy_state(cfg, nets, k_init, rep['encoder'], rep['unc'])
 
         # the goal table is train tasks then eval tasks, as evaluate() expects
         env, env_params = make_point_robot(exp['env_params']['n_tasks'], cfg.max_path_length,

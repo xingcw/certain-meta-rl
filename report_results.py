@@ -13,6 +13,9 @@ import pandas as pd
 PAPER = {
     'CLASSIFIER': {'one_shot': (-9.27, 0.69), 'zero_shot': (-17.68, 0.49)},
     'FOCAL': {'one_shot': (-11.20, 0.77), 'zero_shot': (-11.57, 0.76)},
+    # one-shot from Table 5 (release config alpha=2); zero-shot from Table 7 at
+    # alpha=1, the closest tabulated setting (alpha=2 is not in Table 7)
+    'UNICORN': {'one_shot': (-10.06, 1.27), 'zero_shot': (-17.95, 1.32)},
     'CLASSIFIER-Naive-z0': {'one_shot': (-13.30, 1.00)},
     'CLASSIFIER-Random': {'one_shot': (-10.04, 0.78)},
     'CLASSIFIER-Mean': {'one_shot': (-9.89, 0.35)},
